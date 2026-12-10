@@ -15,20 +15,59 @@ The service receives every event of many simulated banking nights on one endpoin
 
 ## Contents
 
-1. [Features at a glance](#features-at-a-glance)
-2. [Architecture](#architecture)
-3. [Request lifecycle](#request-lifecycle)
-4. [Event ordering and idempotency](#event-ordering-and-idempotency)
-5. [Decision pipeline](#decision-pipeline)
-6. [Rule language and compiler](#rule-language-and-compiler)
-7. [Rule engine semantics](#rule-engine-semantics)
-8. [Ledger: balances, holds and freezes](#ledger-balances-holds-and-freezes)
-9. [Validation and error codes](#validation-and-error-codes)
-10. [Project structure](#project-structure)
-11. [Running locally](#running-locally)
-12. [Configuration](#configuration)
-13. [Testing](#testing)
-14. [Deployment](#deployment)
+1. [How it works](#how-it-works)
+2. [Features at a glance](#features-at-a-glance)
+3. [Architecture](#architecture)
+4. [Request lifecycle](#request-lifecycle)
+5. [Event ordering and idempotency](#event-ordering-and-idempotency)
+6. [Decision pipeline](#decision-pipeline)
+7. [Rule language and compiler](#rule-language-and-compiler)
+8. [Rule engine semantics](#rule-engine-semantics)
+9. [Ledger: balances, holds and freezes](#ledger-balances-holds-and-freezes)
+10. [Validation and error codes](#validation-and-error-codes)
+11. [Project structure](#project-structure)
+12. [Running locally](#running-locally)
+13. [Configuration](#configuration)
+14. [Testing](#testing)
+15. [Deployment](#deployment)
+
+---
+
+## How it works
+
+```
+request ─► validate ─► session (per session_id) ─► sequencer ─► pipeline ─► stored response
+                                                    │                │
+                                       waits for missing seqs   rules + facts + ledger
+```
+
+- **Validation** (`src/validate.ts`): malformed JSON, missing or invalid fields, an unknown type, session or
+  account give `400` with the right code. Bodies are parsed by hand, so `100.0` is rejected as a non-integer.
+- **Sequencer** (`src/session.ts`): each night processes events strictly in `seq` order. An event that
+  arrives early is held (the HTTP request stays open) until the ones before it are done. If a seq is
+  missing for `gap_timeout_ms`, it is given up and a late copy gets `409 STALE_SEQ`. Duplicates get the
+  stored response, and the same seq with a different payload gets `409 PAYLOAD_MISMATCH`.
+  Node runs one event at a time per night, so a rush of requests on one account can never over-spend it.
+- **Pipeline** (`Session.money`): money in, frozen, funds, rules, hold capacity, freeze, apply,
+  exactly as in section 10.2 of the problem statement. Analyst verdicts settle open holds and
+  mark FRAUD payees as confirmed fraudsters.
+- **Rule parser** (`src/rules/parser.ts`): deterministic, with no network calls. It pulls out the outcome words
+  (decision, reason, freeze, stop), splits the condition on the grouping the desk always says out loud
+  (`both … and`, `either … or`, `all of these:`, `it is not the case that`), and maps each leaf to a
+  keyword, operator and value. Anything the keyword table doesn't define (a "risk score", a window that
+  doesn't exist) becomes a missing fact, as the spec requires.
+- **LLM fallback** (`src/rules/llm.ts`, optional): when `LLM_API_KEY` is set and the parser can't map part
+  of a rule, that one rule is sent to an OpenAI-compatible API (OpenRouter by default). The answer is
+  checked strictly against the keyword table, and the parser's own result is used if anything fails.
+- **Engine** (`src/rules/engine.ts`): strict types, missing facts make every operator false except
+  `is_missing`, and rules run by priority then id. When several rules match, the most severe decision wins
+  (DECLINE > HOLD > APPROVE) and reason codes come only from the matched rules with that decision.
+- **Facts** (`src/features.ts`): every built-in fact and feature from the keyword table, computed from
+  the night's history with inclusive windows.
+- **Backup** (`src/store.ts`, optional): with `DATABASE_URL` set (Neon Postgres), each processed event
+  is saved in the background and replayed on startup, so a restart keeps every live night.
+
+The sections below explain each part in more detail, with diagrams.
 
 ---
 
@@ -321,7 +360,7 @@ All settings are optional environment variables.
 Offline parser tests:
 
 ```bash
-npx tsx test/parse.ts                          # all known rule phrasings compile as expected
+npx tsx test/parse.ts                          # 68 known rule phrasings compile as expected
 npx tsx test/parse.ts "If the amount is ..."   # shows what one rule text compiles to
 ```
 
@@ -330,7 +369,7 @@ With the server running (add a base URL as the last argument to test a deploymen
 ```bash
 npx tsx test/replay.ts test/night0.json        # replays Night 0 and diffs every response
 npx tsx test/scenarios.ts                      # validation, ordering, ledger and burst checks
-npx tsx test/edge.ts                           # edge cases and concurrent rushes
+npx tsx test/edge.ts                           # 86 edge-case checks, including concurrent rushes
 ```
 
 Night 0 passes exactly, both locally and on the deployed service.
